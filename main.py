@@ -9,6 +9,7 @@ runs, so it can be raised as your link gets faster.
 """
 
 import json
+import os
 import sys
 import time
 import traceback
@@ -31,6 +32,15 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+# When packaged with PyInstaller --windowed there is no console, so sys.stdout
+# and sys.stderr are None. speedtest-cli wraps stdout/stderr at import time
+# (_Py3Utf8Output calls f.fileno()), which raises AttributeError on None and is
+# not caught by its except OSError. Give it real streams before importing.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w")
 
 # speedtest-cli exposes the module as "speedtest"
 import speedtest

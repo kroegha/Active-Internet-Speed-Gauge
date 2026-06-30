@@ -5,6 +5,14 @@ configurable Plotly gauge. The gauge maximum defaults to **500 Mbps** and can be
 changed to 100 / 300 / 500 / 1000 / 2000 / 5000 from the dropdown — your choice
 is saved to `%USERPROFILE%\.speedgauge.json` and restored next launch.
 
+## Download
+Grab the latest prebuilt Windows executable from the
+**[Releases page](https://github.com/kroegha/Active-Internet-Speed-Gauge/releases/latest)**
+— download `SpeedGauge.exe` and run it. No Python install required.
+
+Prefer to build it yourself, or want the latest source? See
+[Build a standalone .exe](#build-a-standalone-exe) below.
+
 ## Features
 - Download speed measurement (optional upload + ping)
 - Resilient measurement: Ookla speedtest is the primary path, with an automatic

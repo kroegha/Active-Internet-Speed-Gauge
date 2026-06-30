@@ -9,8 +9,11 @@ runs, so it can be raised as your link gets faster.
 """
 
 import json
+import os
 import sys
+import time
 import traceback
+import urllib.request
 from pathlib import Path
 
 import plotly.graph_objects as go
@@ -30,12 +33,35 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+# When packaged with PyInstaller --windowed there is no console, so sys.stdout
+# and sys.stderr are None. speedtest-cli wraps stdout/stderr at import time
+# (_Py3Utf8Output calls f.fileno()), which raises AttributeError on None and is
+# not caught by its except OSError. Give it real streams before importing.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w")
+
 # speedtest-cli exposes the module as "speedtest"
 import speedtest
 
 CONFIG_PATH = Path.home() / ".speedgauge.json"
 DEFAULT_MAX = 500          # Mbps - matches current link, raise as needed
 PRESET_RANGES = [100, 300, 500, 1000, 2000, 5000]
+
+# Fallback download measurement (used when Ookla speedtest is unavailable).
+# Each mirror serves a large file; we stream one for a fixed window and count
+# throughput. Standard-library only (urllib/http.client). The list is tried in
+# order so a host that is blocked/unreachable falls through to the next.
+FALLBACK_MIRRORS = [
+    ("Cloudflare", "https://speed.cloudflare.com/__down?bytes=314572800"),
+    ("Hetzner", "https://ash-speed.hetzner.com/100MB.bin"),
+    ("OVH", "https://proof.ovh.net/files/100Mb.dat"),
+    ("thinkbroadband", "http://ipv4.download.thinkbroadband.com/100MB.zip"),
+]
+FALLBACK_DURATION = 8.0    # seconds to sample throughput
+FALLBACK_CHUNK = 1 << 16   # 64 KiB read size
+FALLBACK_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SpeedGauge/1.0 (fallback)"
 
 
 # --------------------------------------------------------------------------- #
@@ -67,23 +93,73 @@ class SpeedWorker(QThread):
         self.measure_upload = measure_upload
 
     def run(self) -> None:
+        # Primary path: Ookla speedtest-cli. Falls back to a direct timed HTTP
+        # download if Ookla is unavailable (rate-limited, 403, proxy/VPN, etc.).
         try:
-            s = speedtest.Speedtest(secure=True)
-            s.get_best_server()
-            download = round(s.download() / 1e6, 2)
-            upload = round(s.upload() / 1e6, 2) if self.measure_upload else None
-            res = s.results.dict()
-            self.finished_ok.emit(
-                {
-                    "download": download,
-                    "upload": upload,
-                    "ping": round(res.get("ping", 0), 1),
-                    "isp": res.get("client", {}).get("isp", "Unknown ISP"),
-                    "server": res.get("server", {}).get("sponsor", "Unknown server"),
-                }
-            )
+            self.finished_ok.emit(self._run_ookla())
+            return
         except Exception:
-            self.failed.emit(traceback.format_exc(limit=1).strip().splitlines()[-1])
+            ookla_err = traceback.format_exc(limit=1).strip().splitlines()[-1]
+
+        try:
+            self.finished_ok.emit(self._run_fallback())
+        except Exception:
+            fb_err = traceback.format_exc(limit=1).strip().splitlines()[-1]
+            self.failed.emit(f"Ookla: {ookla_err}  |  Fallback: {fb_err}")
+
+    def _run_ookla(self) -> dict:
+        s = speedtest.Speedtest(secure=True)
+        s.get_best_server()
+        download = round(s.download() / 1e6, 2)
+        upload = round(s.upload() / 1e6, 2) if self.measure_upload else None
+        res = s.results.dict()
+        return {
+            "method": "Ookla speedtest",
+            "download": download,
+            "upload": upload,
+            "ping": round(res.get("ping", 0), 1),
+            "isp": res.get("client", {}).get("isp", "Unknown ISP"),
+            "server": res.get("server", {}).get("sponsor", "Unknown server"),
+        }
+
+    def _run_fallback(self) -> dict:
+        # Stream a large file for a fixed window and count bytes. Download only;
+        # upload/ping are not measured on this path. Mirrors are tried in order
+        # until one responds, so a blocked/unreachable host falls through.
+        errors = []
+        for label, url in FALLBACK_MIRRORS:
+            try:
+                return self._measure_url(label, url)
+            except Exception as exc:
+                errors.append(f"{label}: {type(exc).__name__}")
+        raise RuntimeError("all fallback mirrors failed (" + ", ".join(errors) + ")")
+
+    def _measure_url(self, label: str, url: str) -> dict:
+        req = urllib.request.Request(url, headers={"User-Agent": FALLBACK_UA})
+        total = 0
+        start = time.monotonic()
+        deadline = start + FALLBACK_DURATION
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            host = resp.geturl().split("/")[2]
+            while True:
+                chunk = resp.read(FALLBACK_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if time.monotonic() >= deadline:
+                    break
+        elapsed = time.monotonic() - start
+        if total == 0 or elapsed <= 0:
+            raise RuntimeError("no data received")
+        download = round((total * 8) / elapsed / 1e6, 2)
+        return {
+            "method": f"HTTP fallback ({label})",
+            "download": download,
+            "upload": None,
+            "ping": None,
+            "isp": None,
+            "server": host,
+        }
 
 
 # --------------------------------------------------------------------------- #
@@ -238,10 +314,15 @@ class MainWindow(QMainWindow):
     def on_result(self, r: dict) -> None:
         self.render_gauge(r["download"])
         parts = [f"Download {r['download']} Mbps"]
-        if r["upload"] is not None:
+        if r.get("upload") is not None:
             parts.append(f"Upload {r['upload']} Mbps")
-        parts.append(f"Ping {r['ping']} ms")
-        parts.append(f"{r['isp']} via {r['server']}")
+        if r.get("ping") is not None:
+            parts.append(f"Ping {r['ping']} ms")
+        if r.get("isp"):
+            parts.append(f"{r['isp']} via {r['server']}")
+        elif r.get("server"):
+            parts.append(f"via {r['server']}")
+        parts.append(f"[{r.get('method', 'unknown')}]")
         self.status.setText("   |   ".join(parts))
         self.run_btn.setEnabled(True)
         if r["download"] > self.gauge_max:

@@ -7,11 +7,32 @@ is saved to `%USERPROFILE%\.speedgauge.json` and restored next launch.
 
 ## Features
 - Download speed measurement (optional upload + ping)
+- Resilient measurement: Ookla speedtest is the primary path, with an automatic
+  HTTP fallback when Ookla is unavailable (see below)
 - Adjustable gauge range that persists between runs
 - Color zones (red / amber / green) that rescale to the chosen max
 - Auto-refresh on a user-set interval
 - Background-threaded test so the window never freezes
 - Warns if a result exceeds the current gauge max
+
+## How the speed test works
+The test first tries **Ookla's speedtest** (via `speedtest-cli`), which measures
+download, upload, and ping and reports your ISP/server. Ookla intermittently
+returns *"Cannot retrieve speedtest configuration"* / HTTP 403 when rate-limited
+or behind a restrictive proxy/VPN.
+
+When that happens the app automatically falls back to a **direct HTTP download
+measurement**: it streams a large file from a public mirror for a fixed window
+(~8 s), counts the bytes transferred, and computes Mbps. The fallback uses only
+the Python standard library (`urllib`) — no extra dependencies. It tries several
+mirrors in order (Cloudflare → Hetzner → OVH → thinkbroadband) and uses the
+first that responds.
+
+The status line always reports which method produced the result, e.g.
+`… [Ookla speedtest]` or `… [HTTP fallback (Hetzner)]`. The fallback measures
+**download only** (upload/ping are omitted) and, because it uses a single
+connection to one mirror, may read lower than Ookla's multi-stream figure — it
+is a best-effort number so you always see *a* result rather than an error.
 
 ## Run from source (Windows)
 ```bat
@@ -21,8 +42,9 @@ pip install -r requirements.txt
 python main.py
 ```
 
-> Requires Python 3.10+. If `speedtest-cli` fails to find a server, ensure you
-> are not behind a restrictive proxy/VPN.
+> Requires Python 3.10+. If `speedtest-cli` fails to find a server (proxy/VPN or
+> rate-limiting), the app automatically switches to the HTTP fallback described
+> above, so you still get a download figure.
 
 ## Build a standalone .exe
 ```bat
